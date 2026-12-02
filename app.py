@@ -1,205 +1,198 @@
-import time
-import numpy as np
-import pandas as pd
 import streamlit as st
-import ccxt
+import pandas as pd
+import numpy as np
+import yfinance as yf
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from datetime import date, timedelta
 
-st.set_page_config(page_title="Crypto Screener", layout="wide")
-st.title("Crypto Screener — Binance Spot")
-st.caption("Technical-analysis scanner only. It does not place trades or guarantee outcomes.")
+st.set_page_config(page_title="Crypto & Stock Monitor", page_icon="📈", layout="wide")
 
-TIMEFRAMES = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h",
-              "6h", "8h", "12h", "1d", "3d", "1w", "1M"]
+st.title("📈 Crypto & Stock Monitor")
+st.caption("A personal market dashboard for crypto and equities. Market data is supplied by Yahoo Finance and may be delayed.")
 
-def alma(series, window=9, offset=0.85, sigma=6):
-    m = offset * (window - 1)
-    s = window / sigma
-    weights = np.array([np.exp(-((i - m) ** 2) / (2 * s * s))
-                        for i in range(window)])
+DEFAULT_WATCHLIST = ["BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "AAPL", "NVDA", "TSLA", "SPY"]
+
+def fetch_history(symbol, period, interval):
+    try:
+        data = yf.download(symbol, period=period, interval=interval, auto_adjust=True, progress=False)
+        if data is None or data.empty:
+            return pd.DataFrame()
+        if isinstance(data.columns, pd.MultiIndex):
+            data.columns = data.columns.get_level_values(0)
+        return data.dropna()
+    except Exception:
+        return pd.DataFrame()
+
+def rsi(series, length=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/length, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/length, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+def ema(series, length):
+    return series.ewm(span=length, adjust=False).mean()
+
+def alma(series, length=9, offset=0.85, sigma=6):
+    m = offset * (length - 1)
+    s = length / sigma
+    weights = np.exp(-((np.arange(length) - m) ** 2) / (2 * s * s))
     weights /= weights.sum()
-    return series.rolling(window).apply(lambda x: np.dot(x, weights), raw=True)
+    return series.rolling(length).apply(lambda x: np.dot(x, weights), raw=True)
 
 def add_indicators(df):
     df = df.copy()
-    close = df["close"]
-    high = df["high"]
-    low = df["low"]
-
-    # MACD 12,26,9
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    df["macd"] = ema12 - ema26
-    df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
-    df["macd_hist"] = df["macd"] - df["macd_signal"]
-
-    # RSI 14 (Wilder-style exponential smoothing)
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    avg_loss = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
-    df.loc[(avg_loss == 0) & (avg_gain > 0), "rsi"] = 100
-    df.loc[(avg_loss == 0) & (avg_gain == 0), "rsi"] = 50
-
-    # ALMA 9 / offset 0.85 / sigma 6
-    df["alma"] = alma(close, 9, 0.85, 6)
-
-    # Heikin Ashi
-    ha_close = (df["open"] + high + low + close) / 4
-    ha_open = pd.Series(index=df.index, dtype=float)
-    ha_open.iloc[0] = (df["open"].iloc[0] + close.iloc[0]) / 2
-    for i in range(1, len(df)):
-        ha_open.iloc[i] = (ha_open.iloc[i-1] + ha_close.iloc[i-1]) / 2
-    df["ha_open"] = ha_open
-    df["ha_close"] = ha_close
-    df["ha_bull"] = df["ha_close"] > df["ha_open"]
-
-    # ATR 14 for illustrative risk levels
-    prev_close = close.shift(1)
-    tr = pd.concat([(high-low), (high-prev_close).abs(),
-                    (low-prev_close).abs()], axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+    close = df["Close"]
+    df["RSI"] = rsi(close)
+    df["MACD"] = ema(close, 12) - ema(close, 26)
+    df["MACD_signal"] = ema(df["MACD"], 9)
+    df["ALMA"] = alma(close)
+    df["HA_Close"] = (df["Open"] + df["High"] + df["Low"] + df["Close"]) / 4
+    ha_open = np.zeros(len(df))
+    if len(df):
+        ha_open[0] = (df["Open"].iloc[0] + df["Close"].iloc[0]) / 2
+        for i in range(1, len(df)):
+            ha_open[i] = (ha_open[i-1] + df["HA_Close"].iloc[i-1]) / 2
+    df["HA_Open"] = ha_open
+    df["HA_High"] = pd.concat([df["High"], df["HA_Open"], df["HA_Close"]], axis=1).max(axis=1)
+    df["HA_Low"] = pd.concat([df["Low"], df["HA_Open"], df["HA_Close"]], axis=1).min(axis=1)
     return df
 
-def analyze_symbol(exchange, symbol, timeframe, limit=160):
-    candles = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
-    if not candles or len(candles) < 50:
-        return None
-    df = pd.DataFrame(candles, columns=[
-        "timestamp", "open", "high", "low", "close", "volume"
-    ])
-    # Ignore the currently-forming candle to avoid premature signals.
-    df = df.iloc[:-1].reset_index(drop=True)
-    if len(df) < 40:
-        return None
-    df = add_indicators(df)
-    last, prev = df.iloc[-1], df.iloc[-2]
-
-    bullish_cross = prev["macd"] <= prev["macd_signal"] and last["macd"] > last["macd_signal"]
-    bearish_cross = prev["macd"] >= prev["macd_signal"] and last["macd"] < last["macd_signal"]
-    bullish = bool(last["ha_bull"] and last["close"] > last["alma"]
-                   and bullish_cross and last["rsi"] > 50)
-    bearish = bool((not last["ha_bull"]) and last["close"] < last["alma"]
-                   and bearish_cross and last["rsi"] < 50)
-
-    # ATR-based example levels, not trade instructions.
-    entry = float(last["close"])
-    atr = float(last["atr"]) if pd.notna(last["atr"]) else np.nan
-    if bullish and np.isfinite(atr):
-        stop = entry - 1.5 * atr
-        target1 = entry + 1.5 * (entry - stop)
-        target2 = entry + 2.0 * (entry - stop)
-        signal = "BULLISH"
-    elif bearish and np.isfinite(atr):
-        stop = entry + 1.5 * atr
-        target1 = entry - 1.5 * (stop - entry)
-        target2 = entry - 2.0 * (stop - entry)
-        signal = "BEARISH"
-    else:
-        stop = target1 = target2 = np.nan
-        signal = "WATCH"
-
-    return {
-        "Pair": symbol,
-        "Signal": signal,
-        "Price": entry,
-        "RSI": float(last["rsi"]),
-        "MACD": float(last["macd"]),
-        "MACD Signal": float(last["macd_signal"]),
-        "ALMA": float(last["alma"]),
-        "HA": "Green" if last["ha_bull"] else "Red",
-        "Volume": float(last["volume"]),
-        "Entry (reference)": entry,
-        "Stop Loss (ATR)": stop,
-        "Target 1": target1,
-        "Target 2": target2,
-    }
-
 with st.sidebar:
-    st.header("Scanner settings")
-    timeframe = st.selectbox("Timeframe", TIMEFRAMES, index=7)
-    scan_count = st.slider("Number of top USDT pairs to scan", 10, 100, 30, 5)
-    signal_filter = st.selectbox("Show signals", ["All", "BULLISH", "BEARISH", "WATCH"])
-    min_quote_volume = st.number_input("Minimum 24h quote volume (USDT)",
-                                       min_value=0, value=1_000_000, step=500_000)
-    run = st.button("Run screener", type="primary")
+    st.header("⚙️ Dashboard settings")
+    symbols_text = st.text_area(
+        "Watchlist symbols (comma-separated)",
+        value=", ".join(DEFAULT_WATCHLIST),
+        help="Crypto examples: BTC-USD, ETH-USD, SOL-USD. US stocks: AAPL, MSFT, NVDA. Philippine tickers may not all be supported."
+    )
+    symbols = list(dict.fromkeys(s.strip().upper() for s in symbols_text.split(",") if s.strip()))
+    period = st.selectbox("Chart history", ["1mo", "3mo", "6mo", "1y", "2y", "5y"], index=2)
+    interval_options = ["1d", "1h", "30m", "15m", "5m"]
+    interval = st.selectbox("Chart interval", interval_options, index=0)
+    selected = st.selectbox("Selected asset", symbols if symbols else DEFAULT_WATCHLIST)
+    chart_style = st.radio("Chart type", ["Candlestick", "Heikin Ashi"], horizontal=True)
+    st.caption("Intraday history/interval availability depends on Yahoo Finance limits.")
 
-@st.cache_resource
-def get_exchange():
-    return ccxt.binance({"enableRateLimit": True, "timeout": 20000})
+tabs = st.tabs(["Market overview", "Asset analysis", "Portfolio tracker"])
 
-if run:
-    exchange = get_exchange()
-    progress = st.progress(0)
-    status = st.empty()
-    results = []
-    errors = []
-    try:
-        tickers = exchange.fetch_tickers()
-        candidates = []
-        for symbol, ticker in tickers.items():
-            if not symbol.endswith("/USDT") or ":USDT" in symbol:
-                continue
-            quote_volume = ticker.get("quoteVolume")
-            if quote_volume is None or quote_volume < min_quote_volume:
-                continue
-            candidates.append((symbol, quote_volume))
-        candidates.sort(key=lambda x: x[1], reverse=True)
-        candidates = candidates[:scan_count]
+with tabs[0]:
+    st.subheader("Watchlist")
+    if not symbols:
+        st.info("Add at least one ticker in the sidebar.")
+    else:
+        rows = []
+        progress = st.progress(0)
+        for i, symbol in enumerate(symbols):
+            hist = fetch_history(symbol, "5d", "1d")
+            if not hist.empty and len(hist) >= 1:
+                last = float(hist["Close"].iloc[-1])
+                prev = float(hist["Close"].iloc[-2]) if len(hist) > 1 else last
+                change = ((last - prev) / prev * 100) if prev else 0
+                rows.append({"Symbol": symbol, "Last price": last, "Daily change": change})
+            else:
+                rows.append({"Symbol": symbol, "Last price": np.nan, "Daily change": np.nan})
+            progress.progress((i + 1) / len(symbols))
+        progress.empty()
+        overview = pd.DataFrame(rows)
+        st.dataframe(
+            overview.style.format({"Last price": "{:,.4f}", "Daily change": "{:+.2f}%"}),
+            use_container_width=True,
+            hide_index=True
+        )
+        st.caption("Quotes are indicative and may be delayed. Verify prices with your broker/exchange before trading.")
 
-        if not candidates:
-            st.warning("No pairs match the selected volume filter.")
+with tabs[1]:
+    st.subheader(f"Technical analysis: {selected}")
+    raw = fetch_history(selected, period, interval)
+    if raw.empty:
+        st.warning("No data returned for this ticker and interval. Try another symbol, a longer interval, or a shorter history.")
+    else:
+        data = add_indicators(raw)
+        latest = data.iloc[-1]
+        prev_close = float(data["Close"].iloc[-2]) if len(data) > 1 else float(latest["Close"])
+        change_pct = (float(latest["Close"]) / prev_close - 1) * 100 if prev_close else 0
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Latest close", f"{float(latest['Close']):,.4f}", f"{change_pct:+.2f}%")
+        c2.metric("RSI (14)", f"{float(latest['RSI']):.1f}" if pd.notna(latest["RSI"]) else "N/A")
+        c3.metric("MACD", f"{float(latest['MACD']):.4f}" if pd.notna(latest["MACD"]) else "N/A")
+        c4.metric("ALMA (9)", f"{float(latest['ALMA']):,.4f}" if pd.notna(latest["ALMA"]) else "N/A")
+
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                            row_heights=[0.60, 0.20, 0.20],
+                            subplot_titles=("Price", "MACD", "RSI"))
+        if chart_style == "Candlestick":
+            fig.add_trace(go.Candlestick(x=data.index, open=data["Open"], high=data["High"],
+                                         low=data["Low"], close=data["Close"], name="Price"), row=1, col=1)
         else:
-            for i, (symbol, _) in enumerate(candidates):
-                status.write(f"Scanning {symbol} ({i+1}/{len(candidates)})")
-                try:
-                    row = analyze_symbol(exchange, symbol, timeframe)
-                    if row:
-                        results.append(row)
-                except Exception as exc:
-                    errors.append(f"{symbol}: {str(exc)[:120]}")
-                progress.progress((i + 1) / len(candidates))
-                time.sleep(exchange.rateLimit / 1000)
+            fig.add_trace(go.Candlestick(x=data.index, open=data["HA_Open"], high=data["HA_High"],
+                                         low=data["HA_Low"], close=data["HA_Close"], name="Heikin Ashi"), row=1, col=1)
+        fig.add_trace(go.Scatter(x=data.index, y=data["ALMA"], name="ALMA 9", line=dict(width=1.5)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=data.index, y=data["MACD"], name="MACD", line=dict(width=1.3)), row=2, col=1)
+        fig.add_trace(go.Scatter(x=data.index, y=data["MACD_signal"], name="Signal", line=dict(width=1.3)), row=2, col=1)
+        fig.add_hline(y=0, line_dash="dot", row=2, col=1)
+        fig.add_trace(go.Scatter(x=data.index, y=data["RSI"], name="RSI", line=dict(width=1.3)), row=3, col=1)
+        fig.add_hline(y=70, line_dash="dot", row=3, col=1)
+        fig.add_hline(y=30, line_dash="dot", row=3, col=1)
+        fig.update_layout(height=820, xaxis_rangeslider_visible=False, legend_orientation="h",
+                          margin=dict(l=10, r=10, t=50, b=10))
+        fig.update_yaxes(title_text="Price", row=1, col=1)
+        fig.update_yaxes(title_text="MACD", row=2, col=1)
+        fig.update_yaxes(title_text="RSI", range=[0, 100], row=3, col=1)
+        st.plotly_chart(fig, use_container_width=True)
 
-        if results:
-            out = pd.DataFrame(results)
-            if signal_filter != "All":
-                out = out[out["Signal"] == signal_filter]
-            rank = {"BULLISH": 0, "BEARISH": 1, "WATCH": 2}
-            out["_rank"] = out["Signal"].map(rank)
-            out = out.sort_values(["_rank", "RSI"], ascending=[True, False]).drop(columns="_rank")
-            st.subheader(f"Results — {timeframe}")
-            st.dataframe(out, use_container_width=True, hide_index=True)
-            st.download_button("Download results as CSV",
-                               out.to_csv(index=False).encode("utf-8"),
-                               file_name=f"crypto_screener_{timeframe}.csv",
-                               mime="text/csv")
-            bullish_count = int((out["Signal"] == "BULLISH").sum())
-            bearish_count = int((out["Signal"] == "BEARISH").sum())
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Pairs displayed", len(out))
-            c2.metric("Bullish", bullish_count)
-            c3.metric("Bearish", bearish_count)
+        macd_state = "Bullish" if latest["MACD"] > latest["MACD_signal"] else "Bearish"
+        rsi_value = latest["RSI"]
+        rsi_state = "Overbought zone" if rsi_value >= 70 else ("Oversold zone" if rsi_value <= 30 else "Neutral zone")
+        alma_state = "Above ALMA" if latest["Close"] > latest["ALMA"] else "Below ALMA"
+        st.markdown("**Indicator snapshot**")
+        st.write(f"- MACD: **{macd_state}** (MACD versus signal line)")
+        st.write(f"- RSI: **{rsi_state}**")
+        st.write(f"- Price: **{alma_state}**")
+        st.caption("These are indicator readings, not guaranteed buy/sell signals. Confirm with your own strategy and risk controls.")
+
+with tabs[2]:
+    st.subheader("Portfolio tracker")
+    st.write("Enter your holdings manually. Values are calculated using the latest available quote.")
+    if "holdings" not in st.session_state:
+        st.session_state.holdings = pd.DataFrame([
+            {"Symbol": "BTC-USD", "Quantity": 0.0, "Average cost": 0.0},
+            {"Symbol": "ETH-USD", "Quantity": 0.0, "Average cost": 0.0},
+        ])
+    edited = st.data_editor(st.session_state.holdings, num_rows="dynamic", use_container_width=True,
+                            column_config={
+                                "Symbol": st.column_config.TextColumn("Symbol"),
+                                "Quantity": st.column_config.NumberColumn("Quantity", min_value=0.0, step=0.001),
+                                "Average cost": st.column_config.NumberColumn("Average cost", min_value=0.0, step=0.01)
+                            })
+    st.session_state.holdings = edited
+    if st.button("Refresh portfolio values"):
+        st.rerun()
+    portfolio_rows = []
+    for _, holding in edited.iterrows():
+        symbol = str(holding["Symbol"]).strip().upper()
+        qty = float(holding["Quantity"]) if pd.notna(holding["Quantity"]) else 0.0
+        cost = float(holding["Average cost"]) if pd.notna(holding["Average cost"]) else 0.0
+        quote = fetch_history(symbol, "5d", "1d")
+        if quote.empty:
+            price = np.nan
         else:
-            st.info("No results returned. Try a different timeframe or volume threshold.")
-        if errors:
-            with st.expander(f"Skipped pairs / API errors ({len(errors)})"):
-                st.write("\n".join(errors[:30]))
-    except Exception as exc:
-        st.error(f"Unable to retrieve Binance market data: {exc}")
-else:
-    st.info("Choose your timeframe and scan size, then click **Run screener**.")
-    st.markdown("""
-    **Signal checklist**
-    - Bullish: green Heikin Ashi + close above ALMA + fresh MACD bullish crossover + RSI above 50.
-    - Bearish: red Heikin Ashi + close below ALMA + fresh MACD bearish crossover + RSI below 50.
-    - Watch: the complete setup is not present.
+            price = float(quote["Close"].iloc[-1])
+        value = price * qty if pd.notna(price) else np.nan
+        pnl = (price - cost) * qty if pd.notna(price) else np.nan
+        portfolio_rows.append({"Symbol": symbol, "Quantity": qty, "Avg. cost": cost,
+                               "Latest price": price, "Market value": value, "Unrealized P/L": pnl})
+    if portfolio_rows:
+        pf = pd.DataFrame(portfolio_rows)
+        st.dataframe(pf.style.format({
+            "Quantity": "{:,.6f}", "Avg. cost": "{:,.4f}", "Latest price": "{:,.4f}",
+            "Market value": "{:,.2f}", "Unrealized P/L": "{:+,.2f}"
+        }), use_container_width=True, hide_index=True)
+        total_value = pf["Market value"].sum(min_count=1)
+        total_pnl = pf["Unrealized P/L"].sum(min_count=1)
+        a, b = st.columns(2)
+        a.metric("Total market value", f"{total_value:,.2f}" if pd.notna(total_value) else "N/A")
+        b.metric("Unrealized P/L", f"{total_pnl:+,.2f}" if pd.notna(total_pnl) else "N/A")
 
-    The entry is the last completed candle's close. Stop and targets use an illustrative
-    1.5× ATR stop and 1.5R / 2R targets. Adjust and backtest these rules before relying on them.
-    """)
-
-st.caption("Data source: Binance public spot market data via CCXT. No API key is required. "
-           "This app does not execute orders. Exchange availability and rate limits apply.")
+st.divider()
+st.caption("Educational monitoring tool only. It does not execute trades, connect to your exchange account, or provide financial advice. Never enter exchange API keys or passwords in this app.")
